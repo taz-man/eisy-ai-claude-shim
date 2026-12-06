@@ -195,6 +195,18 @@ guarantee against that.
   up and killed the handler thread mid-response. Fixed: `RequestRejected`
   now returns a clean `400`, and any other unanticipated exception returns a
   `500` instead of dropping the connection.
+- **File attachments (eisy-ai 2.5.0 / nucore-ai 4.4.0) were silently dropped.**
+  Anthropic's native `image`/`document` content blocks -- whether attached
+  directly to a message or nested inside a `read_attachment` tool result --
+  got discarded by this shim's Anthropic<->OpenAI message translation, which
+  only understood `text`/`tool_use`/`tool_result` blocks. `directsdk.py`
+  already passes these blocks straight through unmodified on both the
+  request and tool-result paths, so the fix is purely in this shim's own
+  translation: preserve `image`/`document` blocks instead of dropping them,
+  falling back to the old plain-string behavior when a message/tool-result
+  is text-only (no behavior change for the common case). Verified via direct
+  unit-level tests against the translation function; not yet verified
+  against a real end-to-end eisy-ai file upload.
 
 ## Attribution
 

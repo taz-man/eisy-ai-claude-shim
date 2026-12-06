@@ -96,13 +96,13 @@ def anthropic_messages_to_openai(system, messages):
             out.append({"role": role, "content": ""})
             continue
 
-        text_parts = []
+        content_parts = []
         tool_calls = []
         tool_results = []
         for block in content:
             btype = block.get("type")
             if btype == "text":
-                text_parts.append(block.get("text", ""))
+                content_parts.append({"type": "text", "text": block.get("text", "")})
             elif btype == "tool_use":
                 tool_calls.append({
                     "id": block.get("id"),
@@ -112,31 +112,54 @@ def anthropic_messages_to_openai(system, messages):
                         "arguments": json.dumps(block.get("input", {})),
                     },
                 })
+            # Attachments (eisy-ai 2.5.0 / nucore-ai 4.4.0 file-upload feature):
+            # directsdk passes these Anthropic-native blocks straight through
+            # unmodified to the real Claude backend, so no translation needed
+            # here beyond keeping them in the content list instead of dropping
+            # them. tool_result stays handled separately above/below.
+            elif btype in ("image", "document"):
+                content_parts.append(block)
             elif btype == "tool_result":
                 result_content = block.get("content", "")
                 if isinstance(result_content, list):
-                    result_content = "\n".join(
-                        b.get("text", "") for b in result_content if isinstance(b, dict)
+                    # Preserve image/document blocks (e.g. from the 2.5.0
+                    # read_attachment tool) instead of collapsing to text-only.
+                    # directsdk's own content_blocks() reconstructs a proper
+                    # native tool_result from this list on the way back out.
+                    has_attachment_block = any(
+                        isinstance(b, dict) and b.get("type") in ("image", "document")
+                        for b in result_content
                     )
+                    if has_attachment_block:
+                        result_content = result_content
+                    else:
+                        result_content = "\n".join(
+                            b.get("text", "") for b in result_content if isinstance(b, dict)
+                        )
                 tool_results.append({
                     "role": "tool",
                     "tool_call_id": block.get("tool_use_id"),
-                    "content": result_content if isinstance(result_content, str) else json.dumps(result_content),
+                    "content": result_content if isinstance(result_content, (str, list)) else json.dumps(result_content),
                 })
-            # image blocks etc.: dropped (unsupported in this shim for now)
 
         # tool_result blocks arrive on a "user" turn in Anthropic's protocol but
         # must become separate role="tool" messages in OpenAI's.
         out.extend(tool_results)
 
+        joined_text = "\n".join(p["text"] for p in content_parts if p["type"] == "text")
+        has_attachment = any(p["type"] in ("image", "document") for p in content_parts)
+
         if role == "assistant":
+            # Assistants don't emit attachments; text-only is always correct here.
             out.append({
                 "role": "assistant",
-                "content": "\n".join(text_parts) if text_parts else None,
+                "content": joined_text if content_parts else None,
                 **({"tool_calls": tool_calls} if tool_calls else {}),
             })
-        elif text_parts:
-            out.append({"role": role, "content": "\n".join(text_parts)})
+        elif has_attachment:
+            out.append({"role": role, "content": content_parts})
+        elif content_parts:
+            out.append({"role": role, "content": joined_text})
 
     if dynamic_text:
         # Prepend the non-cacheable system content to the latest message
@@ -184,6 +207,12 @@ def _dump_request_shape(body):
             msg_shapes.append({"role": m.get("role"), "content_type": type(content).__name__})
     shape["messages"] = msg_shapes
     shape["top_level_keys"] = sorted(body.keys())
+    tools = body.get("tools") or []
+    shape["tools"] = [
+        {"type": t.get("type"), "name": t.get("name"), "has_input_schema": "input_schema" in t}
+        if isinstance(t, dict) else None
+        for t in tools
+    ]
     log({"event": "debug_shape", **shape})
 
 
